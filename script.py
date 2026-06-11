@@ -1,132 +1,113 @@
-import cmd
-import shlex
-import argparse
+import typer
 from github import Github, GithubException
+from typing import Optional
+
+# 1. Initialize the Typer App instance
+app = typer.Typer(
+    help="Unified GitHub Context CLI tool to process logs and display issue metadata."
+)
 
 
-class MyCLi(cmd.Cmd):
-    prompt = ">>> "
+class AppState:
+    """Class to mimic internal class state handling cleanly within Typer."""
 
     def __init__(self):
-        super().__init__()
-        # Initializing global state tracking within the class object instance
-        self.state = {
-            "auth_token": None,
-            "debug": False
-        }
+        self.auth_token: Optional[str] = None
+        self.debug: bool = False
 
-    def do_exit(self, arg):
-        """Exit the application."""
-        print("Goodbye!")
-        return True
 
-    def do_hello(self, arg):
-        """Print hello world."""
-        print("hello world")
+# 2. Main structural Callback engine to capture global application flags
+@app.callback()
+def main(
+        ctx: typer.Context,
+        token: Optional[str] = typer.Option(None, "--token", "-t", help="Global GitHub Authentication Token."),
+        debug: bool = typer.Option(False, "--debug", help="Enable verbose execution trace logs.")
+):
+    """
+    Configure global parameters before executing nested subcommands.
+    """
+    # Initialize and persist context state across executions
+    state = AppState()
+    state.auth_token = token
+    state.debug = debug
+    ctx.obj = state
 
-    def do_set_config(self, arg):
-        """
-        Configure global application settings.
-        Usage: set_config --token <your_token> --debug
-        """
-        # Define an isolated parser for global flags
-        parser = argparse.ArgumentParser(prog="set_config")
-        parser.add_argument("--token", "-t", help="Global GitHub Auth Token.")
-        parser.add_argument("--debug", action="store_true", help="Enable verbose debug printing.")
+    if debug:
+        typer.secho(f"[DEBUG MODE ENABLED] Token active status: {bool(token)}", fg=typer.colors.YELLOW)
 
-        try:
-            # Use shlex to safely split terminal strings into arguments
-            args = parser.parse_args(shlex.split(arg))
-            if args.token:
-                self.state["auth_token"] = args.token
-                print(f"Token updated successfully.")
-            if args.debug:
-                self.state["debug"] = True
-                print("[DEBUG MODE ENABLED] Initializing root structures...")
-        except SystemExit:
-            # Prevent argparse from closing your entire app on a typo or help command
-            pass
 
-    def do_git(self, arg):
-        """
-        Process repository logs and display specific issue details.
-        Usage: git <repo_url> [--index-number <id>]
-        """
-        # Define a specialized parser for the git command layout
-        parser = argparse.ArgumentParser(prog="git")
-        parser.add_argument("repo_url", help="The GitHub repository URL (ending in .git).")
-        parser.add_argument("--index-number", "-i", type=int, help="Specific GitHub Issue ID number to filter.")
+@app.command()
+def git(
+        ctx: typer.Context,
+        repo_url: str = typer.Argument(..., help="The target GitHub repository URL (must end with .git)."),
+        index_number: Optional[int] = typer.Option(None, "--index-number", "-i",
+                                                   help="Filter and display details for a specific Issue ID.")
+):
+    """
+    Process repository metadata logs and render matching issue cards.
+    """
+    # Pull global variables from context state mapping
+    state: AppState = ctx.obj
 
-        try:
-            parsed_args = parser.parse_args(shlex.split(arg))
-        except SystemExit:
-            return  # Prevent argparse from killing the interactive session if input fails
+    # Validation check for target string sequence layout
+    if not repo_url.endswith(".git"):
+        typer.secho("Error: The repository link must end with '.git'", fg=typer.colors.RED, err=True)
+        raise typer.Exit(code=1)
 
-        # Read configs from application state
-        auth_token = self.state["auth_token"]
-        is_debug = self.state["debug"]
+    try:
+        # Extract owner and repository fragments cleanly
+        parts = repo_url.split("github.com/")[-1].strip("/").split("/")
 
-        if is_debug:
-            print(f"[DEBUG] Active Token: {bool(auth_token)}")
+        if len(parts) >= 2:
+            owner = parts[0]
+            repo_name = parts[1].split(".git")[0]
+            typer.secho(f"Targeting Owner: {owner} | Repo: {repo_name}", fg=typer.colors.CYAN)
+        else:
+            typer.secho("Error: Could not parse owner and repository strings from link.", fg=typer.colors.RED, err=True)
+            raise typer.Exit(code=1)
 
-        # Validation of the repository link format
-        if not parsed_args.repo_url.endswith(".git"):
-            print("Error: The repository link must end with '.git'")
+        # Initialize API client connection
+        git_client = Github(auth=state.auth_token) if state.auth_token else Github()
+        repo = git_client.get_repo(f"{owner}/{repo_name}")
+
+        # Isolated tracking branch loop for singular requested target issue matching
+        if index_number is not None:
+            try:
+                issue = repo.get_issue(number=index_number)
+                if issue.state == "open":
+                    typer.echo("-" * 60)
+                    typer.secho(f"Issue : #{issue.number} \t || \t{issue.title}", fg=typer.colors.GREEN)
+                    typer.echo(f"Body:\n{issue.body or 'No description provided.'}")
+                    typer.echo("-" * 60 + "\n")
+                else:
+                    typer.echo(f"Issue #{index_number} is found but currently closed.")
+            except Exception:
+                typer.secho(f"Error: Issue #{index_number} does not exist in this repository.", fg=typer.colors.RED,
+                            err=True)
             return
 
-        try:
-            # Extract owner and repo name from the string URL safe structure
-            parts = parsed_args.repo_url.split("github.com/")[-1].strip("/").split("/")
+        # Routine fallback collection sequence tracking down all open targets
+        open_issues = repo.get_issues(state="open")
 
-            if len(parts) >= 2:
-                owner = parts[0]
-                repo_name = parts[1].split(".git")[0]
-                print(f"Targeting Owner: {owner} | Repo: {repo_name}")
-            else:
-                print("Error: Could not parse owner and repository strings from link.")
-                return
+        if open_issues.totalCount == 0:
+            typer.echo("No open issues found.")
+            return
 
-            # Initialize GitHub client cleanly
-            git = Github(auth=auth_token) if auth_token else Github()
-            repo = git.get_repo(f"{owner}/{repo_name}")
+        for issue in open_issues:
+            _print_issue_card(issue)
 
-            # Optimized Blending Logic: Direct query for specific issue ID (saves massive network overhead)
-            if parsed_args.index_number is not None:
-                try:
-                    issue = repo.get_issue(number=parsed_args.index_number)
-                    if issue.state == "open":
-                        print('-----------------------------------------------------------')
-                        print(f"Issue : #{issue.number} \t || \t{issue.title}")
-                        print(f"Body:\n{issue.body or 'No description provided.'}")
-                        print('-----------------------------------------------------------\n')
-                    else:
-                        print(f"Issue #{parsed_args.index_number} is found but currently closed.")
-                except Exception:
-                    print(f"Error: Issue #{parsed_args.index_number} does not exist in this repository.")
-                return
+    except GithubException as ge:
+        typer.secho(f"GitHub API Error: {ge.data.get('message', ge)}", fg=typer.colors.RED, err=True)
+    except Exception as e:
+        typer.secho(f"An unexpected failure occurred: {e}", fg=typer.colors.RED, err=True)
 
-            # Fallback execution: Loop over all open instances
-            open_issues = repo.get_issues(state="open")
 
-            if open_issues.totalCount == 0:
-                print("No open issues found.")
-                return
-
-            for issue in open_issues:
-                self._print_issue_card(issue)
-
-        except GithubException as ge:
-            print(f"GitHub API Error: {ge.data.get('message', ge)}")
-        except Exception as e:
-            print(f"An error occurred: {e}")
-
-    def _print_issue_card(self, issue):
-        """Internal helper to output uniform formatting layout."""
-        print('-----------------------------------------------------------')
-        print(f"Issue : #{issue.number} \t || \t{issue.title}")
-        print('-----------------------------------------------------------\n')
+def _print_issue_card(issue):
+    """Internal helper tracking method to output uniform styling layout blocks."""
+    typer.echo("-" * 60)
+    typer.secho(f"Issue : #{issue.number} \t || \t{issue.title}", fg=typer.colors.GREEN)
+    typer.echo("-" * 60 + "\n")
 
 
 if __name__ == "__main__":
-    app = MyCLi()
-    app.cmdloop()
+    app()
